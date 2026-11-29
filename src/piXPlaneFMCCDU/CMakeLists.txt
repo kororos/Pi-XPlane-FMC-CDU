@@ -29,8 +29,18 @@ target_link_libraries(pi-FMC
     z 
     png 
     XPlaneUDPClient 
-    XPlaneExtPlaneClient
     )
+
+# The ExtPlane client is built into the program from src/extplane-client
+# (a fixed copy of libXPlane-ExtPlane-Client: thread-safe send buffer,
+# network thread stopped properly), instead of linking the installed
+# libXPlaneExtPlaneClient.so.
+set(EXTPLANE_CLIENT_DIR ${PROJECT_SOURCE_DIR}/src/extplane-client)
+target_sources(pi-FMC PRIVATE
+    ${EXTPLANE_CLIENT_DIR}/ExtPlaneClient.cpp
+    ${EXTPLANE_CLIENT_DIR}/TCPClient.cpp
+    ${EXTPLANE_CLIENT_DIR}/Base64.cpp)
+target_include_directories(pi-FMC BEFORE PRIVATE ${EXTPLANE_CLIENT_DIR})
 
 if(PLATFORM STREQUAL "x86")
     # Real wiringPi only runs on a Pi; use the no-op stand-in in platform/x86.

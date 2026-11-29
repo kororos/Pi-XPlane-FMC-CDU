@@ -25,6 +25,8 @@
 
 #include <stdlib.h>
 #include <time.h>
+#include <mutex>
+#include <thread>
 
 
 #include <XPlaneUDPClient.h>
@@ -91,6 +93,16 @@ protected:
 	 *
 	 */
 	XPlaneExtPlaneClient::ExtPlaneClient * xplaneConnection;
+
+	// All entry points (keypad, rotary encoder, network data, beacon
+	// listener, screen tick) run on different threads; this lock makes
+	// them take turns so FMC switching and data delivery don't overlap.
+	// Recursive because handlers call back into FMCManager.
+	std::recursive_mutex fmcMutex;
+
+	// Incremented for every new connection; callbacks from older
+	// connections (still shutting down) are ignored.
+	unsigned int connectionGeneration = 0;
 
 	/** track time when CLR was pressed.
 	 * 	Used to trigger going to Select screen if held

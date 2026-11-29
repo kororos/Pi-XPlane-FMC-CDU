@@ -68,6 +68,7 @@ FMCManager::~FMCManager() {
 }
 
 void FMCManager::setCurrentFMC(AbstractFMC * fmc) {
+	std::lock_guard<std::recursive_mutex> lock(fmcMutex);
 
 	if (currentFMC != NULL) {
 		currentFMC->deInit();
@@ -82,6 +83,7 @@ void FMCManager::setCurrentFMC(AbstractFMC * fmc) {
 }
 
 void FMCManager::keyPressEvent(int row, int col) {
+	std::lock_guard<std::recursive_mutex> lock(fmcMutex);
 	currentFMC->keyPressEvent(row, col);
 
 	// CLR key pressed, record the time
@@ -93,6 +95,7 @@ void FMCManager::keyPressEvent(int row, int col) {
 }
 
 void FMCManager::keyReleaseEvent(int row, int col) {
+	std::lock_guard<std::recursive_mutex> lock(fmcMutex);
 
 	currentFMC->keyReleaseEvent(row, col);
 
@@ -102,6 +105,7 @@ void FMCManager::keyReleaseEvent(int row, int col) {
 // The rotary encoder dims the keypad backlight on every page; FMCs may
 // also react to it.
 void FMCManager::rotaryEncTurnEvent(int count, int delta){
+	std::lock_guard<std::recursive_mutex> lock(fmcMutex);
 	LEDs::getInstance()->changeBacklight(delta);
 	if (currentFMC) {
 		currentFMC->rotaryEncTurnEvent(count, delta);
@@ -110,12 +114,14 @@ void FMCManager::rotaryEncTurnEvent(int count, int delta){
 
 // Pushing the encoder toggles the backlight off / back on.
 void FMCManager::rotaryEncPressEvent(){
+	std::lock_guard<std::recursive_mutex> lock(fmcMutex);
 	LEDs::getInstance()->toggleBacklight();
 	if (currentFMC) {
 		currentFMC->rotaryEncPressEvent();
 	}
 }
 void FMCManager::tick() {
+	std::lock_guard<std::recursive_mutex> lock(fmcMutex);
 
 	time_t nowTime = time(NULL);
 
@@ -140,6 +146,7 @@ void FMCManager::tick() {
 
 void FMCManager::XPlaneBeaconListener(XPlaneBeaconListener::XPlaneServer server,
 		bool exists) {
+	std::lock_guard<std::recursive_mutex> lock(fmcMutex);
 
 	// tell SelectFMC to update its server list.
 	mainFMC->XPlaneBeaconListenerHandler(server, exists);
@@ -153,24 +160,41 @@ void FMCManager::XPlaneBeaconListener(XPlaneBeaconListener::XPlaneServer server,
 
 
 void FMCManager::connectToServer(std::string host, int port) {
+	std::lock_guard<std::recursive_mutex> lock(fmcMutex);
 
 	ostringstream buf;
 	buf << host << ":" << port;
-	if (currentConnection != buf.str()) {
-		if (xplaneConnection != NULL) {
-			// this should call the destructor, which takes care of
-			// shutting down threads and stuff.
-			syslog (LOG_INFO, "Disconnecting from %s", currentConnection.c_str());
-			delete xplaneConnection;
 
-		}
+	// Always stop the previous connection (it used to be kept running when
+	// connecting to the same host again, leaving several connections open).
+	// Delete it on a separate thread: its destructor waits for its network
+	// thread, which may be waiting for fmcMutex in a callback right now.
+	if (xplaneConnection != NULL) {
+		syslog (LOG_INFO, "Disconnecting from %s", currentConnection.c_str());
+		XPlaneExtPlaneClient::ExtPlaneClient * old = xplaneConnection;
+		xplaneConnection = NULL;
+		std::thread([old]() { delete old; }).detach();
 	}
+
 	currentConnection = buf.str();
 	syslog (LOG_INFO, "Connecting to %s", currentConnection.c_str());
+
+	// Callbacks arrive on the connection's network thread: take the lock
+	// and drop anything from a connection that has since been replaced.
+	unsigned int gen = ++connectionGeneration;
 	xplaneConnection = new XPlaneExtPlaneClient::ExtPlaneClient (host, port,
-			std::bind (&FMCManager::onExtPlaneConnect, this),
-			std::bind (&FMCManager::onExtPlaneDisconnect, this),
-			std::bind (&FMCManager::receiveDataFromServer, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3)
+			[this, gen]() {
+				std::lock_guard<std::recursive_mutex> lock(fmcMutex);
+				if (gen == connectionGeneration) onExtPlaneConnect();
+			},
+			[this, gen]() {
+				std::lock_guard<std::recursive_mutex> lock(fmcMutex);
+				if (gen == connectionGeneration) onExtPlaneDisconnect();
+			},
+			[this, gen](std::string type, std::string dataref, std::string value) {
+				std::lock_guard<std::recursive_mutex> lock(fmcMutex);
+				if (gen == connectionGeneration) receiveDataFromServer(type, dataref, value);
+			}
 	);
 
 }
@@ -180,6 +204,7 @@ void FMCManager::connectToServer(std::string host, int port) {
 
 
 void FMCManager::receiveDataFromServer(std::string type, std::string dataref, std::string value) {
+	std::lock_guard<std::recursive_mutex> lock(fmcMutex);
 
 
 	// aircraft type has changed.
@@ -219,6 +244,7 @@ void FMCManager::receiveDataFromServer(std::string type, std::string dataref, st
 
 
 void FMCManager::subscribeDataRef (std::string dataref, float accuracy) {
+	std::lock_guard<std::recursive_mutex> lock(fmcMutex);
 
 	syslog (LOG_INFO, "SUB %s %f", dataref.c_str(), accuracy);
 
@@ -234,6 +260,7 @@ void FMCManager::subscribeDataRef (std::string dataref, float accuracy) {
 
 
 void FMCManager::unsubscribeDataRef (std::string dataref) {
+	std::lock_guard<std::recursive_mutex> lock(fmcMutex);
 	syslog (LOG_INFO, "UNSUB %s", dataref.c_str());
 	if (xplaneConnection != NULL) {
 		ostringstream buf;
@@ -244,6 +271,7 @@ void FMCManager::unsubscribeDataRef (std::string dataref) {
 
 
 void FMCManager::setDataRef (std::string dataref, string value) {
+	std::lock_guard<std::recursive_mutex> lock(fmcMutex);
 	syslog (LOG_INFO, "SET %s %s", dataref.c_str(), value.c_str());
 	if (xplaneConnection != NULL) {
 		ostringstream buf;
@@ -255,6 +283,7 @@ void FMCManager::setDataRef (std::string dataref, string value) {
 
 
 void FMCManager::sendCommand (std::string cmd) {
+	std::lock_guard<std::recursive_mutex> lock(fmcMutex);
 	syslog (LOG_INFO, "CMD [%s]", cmd.c_str());
 		if (xplaneConnection != NULL) {
 			ostringstream buf;
@@ -264,6 +293,7 @@ void FMCManager::sendCommand (std::string cmd) {
 }
 
 void FMCManager::setCurrentFMC(std::string fmc) {
+	std::lock_guard<std::recursive_mutex> lock(fmcMutex);
 
 	if (actualFMCs.find(fmc) != actualFMCs.end()) {
 		setCurrentFMC (actualFMCs.find(fmc)->second);
@@ -274,6 +304,7 @@ void FMCManager::setCurrentFMC(std::string fmc) {
 
 
 std::vector<std::string> FMCManager::getActualFMCList () {
+	std::lock_guard<std::recursive_mutex> lock(fmcMutex);
 
 	std::vector<std::string> ret;
 
@@ -286,6 +317,7 @@ std::vector<std::string> FMCManager::getActualFMCList () {
 
 
 void FMCManager::onExtPlaneConnect() {
+	std::lock_guard<std::recursive_mutex> lock(fmcMutex);
 
 	subscribeDataRef ("sim/aircraft/view/acf_descrip");
 	subscribeDataRef ("FJCC/UFMC/x737FMC_Version");
@@ -297,6 +329,7 @@ void FMCManager::onExtPlaneConnect() {
 
 
 void FMCManager::onExtPlaneDisconnect() {
+	std::lock_guard<std::recursive_mutex> lock(fmcMutex);
 	mainFMC->onExtPlaneDisconnect();
 	setCurrentFMC (mainFMC);
 }
